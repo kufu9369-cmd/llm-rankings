@@ -1,0 +1,13 @@
+node_modules/
+scripts/node_modules/
+.cache/
+.workbuddy/
+*.genie
+test-output/
+.env
+.env.enc
+*.tmp
+.probe/
+.DS_Store
+Thumbs.db
+refresh-task.log

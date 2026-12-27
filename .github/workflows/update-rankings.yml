@@ -1,0 +1,70 @@
+name: 定时刷新大模型榜单并同步到 COS
+
+on:
+  schedule:
+    # GitHub Actions cron 使用 UTC：每天 00:10 UTC = 北京时间 08:10。
+    # 特意错开整点，降低 GitHub 定时任务排队延迟；对应脚本参数 REFRESH_MINUTE_BEIJING=10。
+    - cron: '10 0 * * *'
+  workflow_dispatch:
+    inputs:
+      full_site_upload:
+        description: '是否同时上传网页 HTML/CSS/JS（默认只上传数据 JSON）'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write # 仅用于把最新 data/rankings.json 提交回仓库留档，便于回滚
+
+concurrency:
+  group: update-rankings
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      REFRESH_HOUR_BEIJING: '8'
+      REFRESH_MINUTE_BEIJING: '10'
+      COS_SECRET_ID: ${{ secrets.COS_SECRET_ID }}
+      COS_SECRET_KEY: ${{ secrets.COS_SECRET_KEY }}
+      # 桶名与地域默认就是你当前的桶，如需更换可在 Settings → Secrets and variables → Actions → Variables 中覆盖
+      COS_BUCKET: ${{ vars.COS_BUCKET || '6775-gu-d9ghrqa3s8b3816cf-1509886618' }}
+      COS_REGION: ${{ vars.COS_REGION || 'ap-shanghai' }}
+      COS_PREFIX: ${{ vars.COS_PREFIX || '' }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: scripts/package-lock.json
+
+      - name: Install updater dependencies
+        run: npm ci --prefix scripts --no-audit --no-fund
+
+      - name: Fetch official leaderboards and generate rankings.json
+        run: node scripts/update-rankings.mjs
+        env:
+          # 用于 GitHub API 探测 LiveBench 最新 release；上传 COS 用的是 COS_SECRET_* 子账号密钥
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload data/rankings.json to COS (默认模式)
+        if: ${{ !(github.event_name == 'workflow_dispatch' && github.event.inputs.full_site_upload == 'true') }}
+        run: node scripts/deploy-cos.mjs --data-only
+
+      - name: Upload full site to COS (手动勾选整站覆盖时)
+        if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.full_site_upload == 'true' }}
+        run: node scripts/deploy-cos.mjs
+
+      - name: Commit latest data snapshot for rollback
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add data/rankings.json
+          git diff --cached --quiet || git commit -m "chore(data): refresh rankings [skip ci]"
+          git push || echo "仓库快照推送跳过（不影响 COS 已更新结果）"
